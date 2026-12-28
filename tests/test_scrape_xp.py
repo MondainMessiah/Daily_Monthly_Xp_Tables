@@ -8,7 +8,7 @@ import scrape_xp_tab9 as tracker
 
 
 class TrackerUtilityTests(unittest.TestCase):
-    def test_low_level_character_is_resolved_by_direct_lookup(self):
+    def test_low_level_character_is_found_beyond_page_30(self):
         class FakeResponse:
             def __init__(self, payload):
                 self.payload = payload
@@ -21,25 +21,41 @@ class TrackerUtilityTests(unittest.TestCase):
 
         class FakeSession:
             def __init__(self):
-                self.calls = []
+                self.pages_requested = []
 
             def get(self, url, timeout):
-                self.calls.append(url)
-                if "/highscores/" in url:
-                    return FakeResponse({"highscores": {"highscore_list": []}})
+                page = int(url.rsplit("/", 1)[1])
+                self.pages_requested.append(page)
+                entries = (
+                    [{"name": "Zanron The Monk", "value": "123456"}]
+                    if page == 31 else []
+                )
                 return FakeResponse({
-                    "character": {
-                        "character": {
-                            "name": "Zanron The Monk",
-                            "experience": 123456,
-                        }
+                    "highscores": {
+                        "highscore_page": {"total_pages": 31},
+                        "highscore_list": entries,
                     }
                 })
 
         session = FakeSession()
         result = tracker.fetch_via_tibiadata_highscores(["Zanron The Monk"], session)
         self.assertEqual(result, {"Zanron The Monk": 123456})
-        self.assertTrue(any("/v5/character/Zanron%20The%20Monk" in url for url in session.calls))
+        self.assertEqual(session.pages_requested, list(range(1, 32)))
+
+    def test_highscore_fetch_fails_when_total_pages_is_missing(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"highscores": {"highscore_list": []}}
+
+        class FakeSession:
+            def get(self, url, timeout):
+                return FakeResponse()
+
+        with self.assertRaisesRegex(RuntimeError, "total_pages"):
+            tracker.fetch_via_tibiadata_highscores(["Zanron The Monk"], FakeSession())
 
     def test_parse_xp_value_handles_sign_and_commas(self):
         self.assertEqual(tracker.parse_xp_value("+1,234"), 1234)
