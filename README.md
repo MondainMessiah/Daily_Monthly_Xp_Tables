@@ -25,7 +25,7 @@ Keep these files in version control. Back them up before manually editing or res
 
 - TibiaData GET requests use timeouts and retry transient HTTP failures, including rate limits.
 - The tracker uses TibiaData API v5. If a highscore page fails or the response is malformed, the run stops before updating tracker state.
-- Configured characters outside the top 30 highscore pages are resolved through the individual character endpoint. This includes lower-level characters such as Zanron The Monk, without lowering the leaderboard cutoff for everyone else. If an individual lookup fails or returns an unexpected character, the run fails safely rather than treating the character as zero XP.
+- The scraper reads `highscore_page.total_pages` from TibiaData and searches every page it reports, rather than stopping at page 30. This finds configured lower-ranked characters such as Zanron The Monk whenever they are present in the available experience highscores. The individual character profile endpoint is not used for XP because it does not expose lifetime experience.
 - XP changes larger than the configured `MAX_XP_THRESHOLD` are treated as anomalies. The old baseline is retained so a questionable sample is not silently discarded.
 - JSON files are written atomically. Missing files may use defaults, but malformed or empty files stop the run rather than silently resetting history.
 - Discord delivery is checked. A missing webhook or unsuccessful HTTP response fails the run; the corresponding post date is not marked complete. POST requests are not automatically retried because a timeout can occur after Discord has accepted a message, and retrying could create duplicates.
@@ -43,5 +43,5 @@ python -m unittest discover -s tests -v
 ## Operational notes
 
 - Review the first run on the upgrade branch carefully before merging.
-- The API sweep currently examines pages 1–30 for the configured world. Configured characters outside those pages are individually resolved through the character endpoint.
+- The API sweep follows the page count reported by TibiaData for the configured world. Characters absent from all returned pages remain unknown; they are never assigned zero XP.
 - Do not add a scheduled cron trigger unless you have confirmed that no external scheduler is already dispatching the workflow.
