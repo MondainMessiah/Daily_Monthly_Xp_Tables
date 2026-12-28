@@ -3,7 +3,6 @@ import os
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
@@ -102,20 +101,36 @@ def fetch_via_tibiadata_highscores(target_names, session=None):
     session = session or make_session()
     world_slug = WORLD_NAME.lower()
 
-    print("Sweeping TibiaData experience highscores (pages 1-30)...")
-    for page in range(1, 31):
-        url = f"https://api.tibiadata.com/v5/highscores/{world_slug}/experience/all/{page}"
-        response = session.get(url, timeout=API_TIMEOUT)
-        response.raise_for_status()
-        payload = response.json()
+    # The character profile endpoint exposes level, not lifetime XP. Exact XP
+    # must come from the experience highscores, so follow the API's own page
+    # count instead of assuming the leaderboard ends at page 30.
+    first_url = f"https://api.tibiadata.com/v5/highscores/{world_slug}/experience/all/1"
+    first_response = session.get(first_url, timeout=API_TIMEOUT)
+    first_response.raise_for_status()
+    first_payload = first_response.json()
+    try:
+        total_pages = int(first_payload["highscores"]["highscore_page"]["total_pages"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Highscore response is missing a valid total_pages value") from exc
+    if total_pages < 1 or total_pages > 1000:
+        raise RuntimeError(f"Invalid highscore page count: {total_pages}")
+
+    print(f"Sweeping TibiaData experience highscores (1-{total_pages})...")
+    for page in range(1, total_pages + 1):
+        if page == 1:
+            payload = first_payload
+        else:
+            url = f"https://api.tibiadata.com/v5/highscores/{world_slug}/experience/all/{page}"
+            response = session.get(url, timeout=API_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+
         try:
             entries = payload["highscores"]["highscore_list"]
         except (KeyError, TypeError) as exc:
             raise RuntimeError(f"Unexpected highscore response on page {page}") from exc
         if not isinstance(entries, list):
             raise RuntimeError(f"Invalid highscore list on page {page}")
-        if not entries:
-            break
         for entry in entries:
             try:
                 name = entry["name"]
@@ -127,27 +142,9 @@ def fetch_via_tibiadata_highscores(target_names, session=None):
     for name in target_names:
         value = cached_highscores.get(name.casefold())
         if value is None:
-            # Highscores only contains top-ranked characters. Resolve configured
-            # lower-level characters individually so they remain tracked.
-            url = f"https://api.tibiadata.com/v5/character/{quote(name, safe='')}"
-            response = session.get(url, timeout=API_TIMEOUT)
-            response.raise_for_status()
-            payload = response.json()
-            try:
-                character = payload["character"]["character"]
-                returned_name = character["name"]
-                value = int(character["experience"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    f"Unexpected character response for {name}: {payload!r}"
-                ) from exc
-            if returned_name.casefold() != name.casefold():
-                raise RuntimeError(
-                    f"Character lookup for {name!r} returned {returned_name!r}"
-                )
-            print(f"OK (direct lookup): {name}: {value:,} XP")
-        else:
-            print(f"OK (highscores): {name}: {value:,} XP")
+            print(f"UNKNOWN: {name} was not present in the {total_pages} available highscore pages.")
+            continue
+        print(f"OK (highscores): {name}: {value:,} XP")
         found_chars[name] = value
     return found_chars
 
