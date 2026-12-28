@@ -336,6 +336,18 @@ def main():
     if not current_totals:
         raise RuntimeError("No configured characters were found in the API response.")
 
+    # Existing baselines identify established leaderboard members. Do not record
+    # a partial scrape or post a partial leaderboard if the API temporarily omits
+    # any of them. New characters without a baseline (e.g. Zanron) do not block.
+    current_names = {found.casefold() for found in current_totals}
+    missing_tracked = [name for name in state_totals if name.casefold() not in current_names]
+    if missing_tracked:
+        missing_list = ", ".join(missing_tracked)
+        raise RuntimeError(
+            "Incomplete highscore response; missing established characters: "
+            f"{missing_list}. No tracker state was changed. Retry after TibiaData updates."
+        )
+
     current_scrapes = {}
     new_state_totals = state_totals.copy()
     daily_pb_achievers = []

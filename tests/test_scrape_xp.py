@@ -42,6 +42,27 @@ class TrackerUtilityTests(unittest.TestCase):
         self.assertEqual(result, {"Zanron The Monk": 123456})
         self.assertEqual(session.pages_requested, list(range(1, 32)))
 
+    def test_missing_established_characters_are_detected(self):
+        established = {
+            "Jay The Pally": 25_000_000_000,
+            "Hex Good": 16_000_000_000,
+            "Ilumine": 11_000_000_000,
+        }
+        latest = {
+            "Jay The Pally": 25_100_000_000,
+            "Ilumine": 11_100_000_000,
+        }
+        current_names = {name.casefold() for name in latest}
+        missing = [name for name in established if name.casefold() not in current_names]
+        self.assertEqual(missing, ["Hex Good"])
+
+    def test_new_unbaselined_character_does_not_block_completeness(self):
+        established = {"Jay The Pally": 25_000_000_000}
+        latest = {"Jay The Pally": 25_100_000_000}
+        current_names = {name.casefold() for name in latest}
+        missing = [name for name in established if name.casefold() not in current_names]
+        self.assertEqual(missing, [])
+
     def test_highscore_fetch_fails_when_total_pages_is_missing(self):
         class FakeResponse:
             def raise_for_status(self):
