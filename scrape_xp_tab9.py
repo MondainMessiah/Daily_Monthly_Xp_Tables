@@ -146,9 +146,9 @@ def update_personal_best(name, current_gain):
     return False
 
 
-def update_period_streak(category, winner_name):
+def update_period_streak(category, winner_name, base_state=None):
     """Calculate a streak update; caller persists it only after Discord accepts the post."""
-    all_streaks = load_json(
+    all_streaks = base_state.copy() if base_state is not None else load_json(
         STREAKS_PATH,
         {"daily": {}, "weekly": {}, "monthly": {}, "reigning_king": ""},
     )
@@ -193,7 +193,7 @@ def make_bar(val, max_val):
     return "🟩" * filled + "⬛" * (10 - filled)
 
 
-def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, pb_list=None):
+def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, pb_list=None, streak_state=None):
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
     if not webhook:
         raise RuntimeError("DISCORD_WEBHOOK_URL is not configured; refusing to mark a post as sent.")
@@ -215,7 +215,7 @@ def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, p
             broken_msg,
             king_msg,
             current_king,
-        ) = update_period_streak(streak_cat, top_winner)
+        ) = update_period_streak(streak_cat, top_winner, base_state=streak_state)
         streak_holder = top_winner
     else:
         current_king = load_json(STREAKS_PATH, {}).get("reigning_king", "")
@@ -419,9 +419,8 @@ def main():
         if send_discord_post(
             "Daily Champion", subtitle, daily_ranks, 0x2ECC71, dates, "daily",
             pb_list=daily_pb_achievers,
+            streak_state=all_streaks if king_status_known else None,
         ):
-            if king_status_known:
-                save_json(STREAKS_PATH, all_streaks)
             state["last_daily"] = yesterday
             save_json(STATE_PATH, state)
 
