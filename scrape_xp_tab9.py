@@ -3,6 +3,7 @@ import os
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
@@ -103,7 +104,7 @@ def fetch_via_tibiadata_highscores(target_names, session=None):
 
     print("Sweeping TibiaData experience highscores (pages 1-30)...")
     for page in range(1, 31):
-        url = f"https://api.tibiadata.com/v4/highscores/{world_slug}/experience/all/{page}"
+        url = f"https://api.tibiadata.com/v5/highscores/{world_slug}/experience/all/{page}"
         response = session.get(url, timeout=API_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
@@ -126,10 +127,28 @@ def fetch_via_tibiadata_highscores(target_names, session=None):
     for name in target_names:
         value = cached_highscores.get(name.casefold())
         if value is None:
-            print(f"UNKNOWN: {name} was not found in the fetched highscore pages.")
+            # Highscores only contains top-ranked characters. Resolve configured
+            # lower-level characters individually so they remain tracked.
+            url = f"https://api.tibiadata.com/v5/character/{quote(name, safe='')}"
+            response = session.get(url, timeout=API_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            try:
+                character = payload["character"]["character"]
+                returned_name = character["name"]
+                value = int(character["experience"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Unexpected character response for {name}: {payload!r}"
+                ) from exc
+            if returned_name.casefold() != name.casefold():
+                raise RuntimeError(
+                    f"Character lookup for {name!r} returned {returned_name!r}"
+                )
+            print(f"OK (direct lookup): {name}: {value:,} XP")
         else:
-            found_chars[name] = value
-            print(f"OK: {name}: {value:,} XP")
+            print(f"OK (highscores): {name}: {value:,} XP")
+        found_chars[name] = value
     return found_chars
 
 

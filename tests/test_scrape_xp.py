@@ -8,6 +8,39 @@ import scrape_xp_tab9 as tracker
 
 
 class TrackerUtilityTests(unittest.TestCase):
+    def test_low_level_character_is_resolved_by_direct_lookup(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return self.payload
+
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, timeout):
+                self.calls.append(url)
+                if "/highscores/" in url:
+                    return FakeResponse({"highscores": {"highscore_list": []}})
+                return FakeResponse({
+                    "character": {
+                        "character": {
+                            "name": "Zanron The Monk",
+                            "experience": 123456,
+                        }
+                    }
+                })
+
+        session = FakeSession()
+        result = tracker.fetch_via_tibiadata_highscores(["Zanron The Monk"], session)
+        self.assertEqual(result, {"Zanron The Monk": 123456})
+        self.assertTrue(any("/v5/character/Zanron%20The%20Monk" in url for url in session.calls))
+
     def test_parse_xp_value_handles_sign_and_commas(self):
         self.assertEqual(tracker.parse_xp_value("+1,234"), 1234)
         self.assertEqual(tracker.parse_xp_value("-9,876"), -9876)
