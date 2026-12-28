@@ -28,6 +28,7 @@ Keep these files in version control. Back them up before manually editing or res
 - The scraper reads `highscore_page.total_pages` from TibiaData and searches every page it reports, rather than stopping at page 30. This finds configured lower-ranked characters such as Zanron The Monk whenever they are present in the available experience highscores. The individual character profile endpoint is not used for XP because it does not expose lifetime experience.
 - XP changes larger than the configured `MAX_XP_THRESHOLD` are treated as anomalies. The old baseline is retained so a questionable sample is not silently discarded.
 - JSON files are written atomically. Missing files may use defaults, but malformed or empty files stop the run rather than silently resetting history.
+- Discord leaderboard embeds include the UK-local update time in their footer.
 - Discord delivery is checked. A missing webhook or unsuccessful HTTP response fails the run; the corresponding post date is not marked complete. POST requests are not automatically retried because a timeout can occur after Discord has accepted a message, and retrying could create duplicates.
 - Workflow runs are serialized to avoid concurrent state-file updates. The workflow explicitly grants the `contents: write` permission needed to commit state.
 

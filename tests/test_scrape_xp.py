@@ -57,6 +57,14 @@ class TrackerUtilityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "total_pages"):
             tracker.fetch_via_tibiadata_highscores(["Zanron The Monk"], FakeSession())
 
+    def test_unavailable_characters_are_excluded_from_period_rankings(self):
+        configured = ["Ilumine", "Jay The Pally", "Zanron The Monk"]
+        latest_highscores = {"Ilumine": 4_000_000_000, "Jay The Pally": 5_000_000_000}
+        self.assertEqual(
+            tracker.get_available_characters(configured, latest_highscores),
+            ["Ilumine", "Jay The Pally"],
+        )
+
     def test_parse_xp_value_handles_sign_and_commas(self):
         self.assertEqual(tracker.parse_xp_value("+1,234"), 1234)
         self.assertEqual(tracker.parse_xp_value("-9,876"), -9876)

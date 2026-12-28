@@ -272,7 +272,12 @@ def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, p
         "description": full_desc,
         "fields": fields,
         "color": color,
-        "footer": {"text": f"Team Total: {current_total:,} XP\n{legend}"},
+        "footer": {
+            "text": (
+                f"Team Total: {current_total:,} XP\n{legend}\n"
+                f"Updated: {datetime.now(ZoneInfo(TIMEZONE)).strftime('%d %b %Y, %H:%M')} UK"
+            )
+        },
     }
 
     # Do not retry POST automatically: a timeout can be ambiguous and retries can duplicate posts.
@@ -282,6 +287,11 @@ def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, p
         save_json(STREAKS_PATH, streak_update)
     print(f"Discord accepted: {title} (HTTP {response.status_code})")
     return True
+
+
+def get_available_characters(chars, current_totals):
+    """Keep only characters present in the latest successful highscore sweep."""
+    return [name for name in chars if name in current_totals]
 
 
 def get_summed_xp(logs, chars, days=None, month_prefix=None, now=None):
@@ -409,14 +419,16 @@ def main():
         else:
             king_died_msg = f"\n👑 **{top_daily_winner}** has claimed the vacant throne!"
 
+    available_chars = get_available_characters(chars, current_totals)
+
     if dates["is_monday"] and state.get("last_weekly") != yesterday:
-        ranking = get_summed_xp(logs, chars, days=7)
+        ranking = get_summed_xp(logs, available_chars, days=7)
         if ranking and send_discord_post("Weekly XP Totals", "🗓️ Period: **Last 7 Days**", ranking, 0x3498DB, dates, "weekly"):
             state["last_weekly"] = yesterday
             save_json(STATE_PATH, state)
 
     if dates["is_first"] and state.get("last_monthly") != yesterday:
-        ranking = get_summed_xp(logs, chars, month_prefix=dates["month_filter"])
+        ranking = get_summed_xp(logs, available_chars, month_prefix=dates["month_filter"])
         if ranking and send_discord_post(
             "Monthly XP Totals",
             f"🗓️ Month: **{dates['month_name']}**",
