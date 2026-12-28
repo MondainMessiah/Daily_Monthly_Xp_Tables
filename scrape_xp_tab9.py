@@ -1,9 +1,13 @@
-import os
 import json
-import requests
+import os
+import tempfile
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # --- CONFIGURATION ---
 BASE_DIR = Path(__file__).resolve().parent
@@ -12,310 +16,414 @@ LOG_PATH = BASE_DIR / "xp_log.json"
 STATE_PATH = BASE_DIR / "post_state.json"
 STREAKS_PATH = BASE_DIR / "streaks.json"
 PB_PATH = BASE_DIR / "personal_bests.json"
+TOTALS_PATH = BASE_DIR / "totals.json"
 TIMEZONE = "Europe/London"
-MAX_XP_THRESHOLD = 200000000 
+MAX_XP_THRESHOLD = 200_000_000
 WORLD_NAME = "Celesta"
+API_TIMEOUT = (5, 20)
 
-def get_dates():
-    tz = ZoneInfo(TIMEZONE)
-    now = datetime.now(tz)
+
+def make_session():
+    """Retry safe GET requests on transient API failures and rate limits."""
+    retry = Retry(
+        total=5,
+        connect=5,
+        read=5,
+        status=5,
+        backoff_factor=1,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=True,
+    )
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.mount("http://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+def get_dates(now=None):
+    now = now or datetime.now(ZoneInfo(TIMEZONE))
     target_date = now - timedelta(days=1)
-        
     return {
         "yesterday_iso": target_date.strftime("%Y-%m-%d"),
         "yesterday_display": target_date.strftime("%d-%m-%y"),
         "month_filter": target_date.strftime("%Y-%m"),
         "is_monday": now.weekday() == 0,
         "is_first": now.day == 1,
-        "month_name": target_date.strftime("%B")
+        "month_name": target_date.strftime("%B"),
     }
 
-# ==========================================
-# 🚀 DEEP HIGHSCORES SWEEP (Pages 1–30)
-# ==========================================
-def fetch_via_tibiadata_highscores(target_names):
-    found_chars = {}
-    world_slug = WORLD_NAME.lower()
-    cached_highscores = {}
 
-    print("🌐 Sweeping highscore pages (1-30) for experience data...")
-    for page in range(1, 31):
-        hs_url = f"https://api.tibiadata.com/v4/highscores/{world_slug}/experience/all/{page}"
-        try:
-            res = requests.get(hs_url, timeout=10)
-            if res.status_code == 200:
-                hs_list = res.json().get("highscores", {}).get("highscore_list", [])
-                if not hs_list:
-                    break  
-                for entry in hs_list:
-                    c_name = entry.get("name", "")
-                    c_xp = entry.get("value", 0)
-                    cached_highscores[c_name.lower()] = int(c_xp)
-        except Exception as e:
-            print(f"❌ [ERROR] API error on highscore page {page}: {e}")
-
-    for name in target_names:
-        matched_xp = cached_highscores.get(name.lower())
-        if matched_xp is not None:
-            found_chars[name] = matched_xp
-            print(f"✅ [SUCCESS] {name}: {matched_xp:,} XP")
-        else:
-            print(f"⚠️ [NOT FOUND] {name} was not found in highscores pages 1-30.")
-            
-    return found_chars
-
-# ==========================================
-# 🔥 ENGINES (Streak / PB / Post)
-# ==========================================
 def load_json(path, fallback=None):
-    if not path.exists(): return fallback or {}
+    """Missing files may use defaults; malformed files must never be silently reset."""
+    path = Path(path)
+    if not path.exists():
+        return fallback.copy() if isinstance(fallback, dict) else (fallback or {})
     try:
-        with open(path, "r") as f:
-            content = f.read().strip(); return json.loads(content) if content else (fallback or {})
-    except: return fallback or {}
+        with path.open("r", encoding="utf-8") as handle:
+            content = handle.read().strip()
+        if not content:
+            raise ValueError("file is empty")
+        return json.loads(content)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Cannot safely read {path}: {exc}") from exc
+
 
 def save_json(path, data):
-    with open(path, "w") as f: json.dump(data, f, indent=2)
+    """Write atomically so an interrupted run cannot leave truncated JSON."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def parse_xp_value(value):
+    """Parse a signed XP value from the historical log format."""
+    text = str(value).strip().replace(",", "").replace("+", "")
+    return int(text)
+
+
+def fetch_via_tibiadata_highscores(target_names, session=None):
+    found_chars = {}
+    cached_highscores = {}
+    session = session or make_session()
+    world_slug = WORLD_NAME.lower()
+
+    print("Sweeping TibiaData experience highscores (pages 1-30)...")
+    for page in range(1, 31):
+        url = f"https://api.tibiadata.com/v4/highscores/{world_slug}/experience/all/{page}"
+        response = session.get(url, timeout=API_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json()
+        try:
+            entries = payload["highscores"]["highscore_list"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(f"Unexpected highscore response on page {page}") from exc
+        if not isinstance(entries, list):
+            raise RuntimeError(f"Invalid highscore list on page {page}")
+        if not entries:
+            break
+        for entry in entries:
+            try:
+                name = entry["name"]
+                xp = int(entry["value"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(f"Invalid highscore entry on page {page}: {entry!r}") from exc
+            cached_highscores[name.casefold()] = xp
+
+    for name in target_names:
+        value = cached_highscores.get(name.casefold())
+        if value is None:
+            print(f"UNKNOWN: {name} was not found in the fetched highscore pages.")
+        else:
+            found_chars[name] = value
+            print(f"OK: {name}: {value:,} XP")
+    return found_chars
+
 
 def update_personal_best(name, current_gain):
     pb_data = load_json(PB_PATH, {})
     current_gain = int(current_gain)
-    if current_gain <= 0: return False
-    old_pb = pb_data.get(name, 0)
+    if current_gain <= 0:
+        return False
+    old_pb = int(pb_data.get(name, 0))
     if current_gain > old_pb:
         pb_data[name] = current_gain
         save_json(PB_PATH, pb_data)
         return True
     return False
 
-def update_period_streak(category, winner_name):
-    all_streaks = load_json(STREAKS_PATH, {"daily":{}, "weekly":{}, "monthly":{}, "reigning_king": ""})
+
+def update_period_streak(category, winner_name, base_state=None):
+    """Calculate a streak update; caller persists it only after Discord accepts the post."""
+    all_streaks = base_state.copy() if base_state is not None else load_json(
+        STREAKS_PATH,
+        {"daily": {}, "weekly": {}, "monthly": {}, "reigning_king": ""},
+    )
     data = all_streaks.get(category, {})
     last_winner = data.get("last_winner", "")
-    last_count = data.get("count", 0)
+    last_count = int(data.get("count", 0))
     reigning_king = all_streaks.get("reigning_king", "")
-    
-    broken_msg, king_msg = "", ""
-    
-    if last_winner.strip().lower() != winner_name.strip().lower():
+    broken_msg = ""
+    king_msg = ""
+
+    if last_winner.strip().casefold() != winner_name.strip().casefold():
         if last_count >= 2 and category == "daily":
-            broken_msg = f"\n💔 **{last_winner}**'s streak of **{last_count}** was broken by **{winner_name}**!"
+            broken_msg = (
+                f"\n💔 **{last_winner}**'s streak of **{last_count}** "
+                f"was broken by **{winner_name}**!"
+            )
         new_count = 1
     else:
         new_count = last_count + 1
-        
+
     if category == "daily" and new_count >= 3:
-        if winner_name.strip().lower() != reigning_king.strip().lower():
-            king_msg = f"\n👑 **A NEW KING HAS BEEN CROWNED!** 👑\n**{winner_name}** has usurped the throne with a 3-day streak!"
+        if winner_name.strip().casefold() != reigning_king.strip().casefold():
+            king_msg = (
+                "\n👑 **A NEW KING HAS BEEN CROWNED!** 👑\n"
+                f"**{winner_name}** has usurped the throne with a 3-day streak!"
+            )
             all_streaks["reigning_king"] = winner_name
         else:
-            king_msg = f"\n👑 **THE KING EXTENDS HIS REIGN!** 👑\n**{winner_name}** is on a **{new_count} day** streak!"
-            
+            king_msg = (
+                "\n👑 **THE KING EXTENDS HIS REIGN!** 👑\n"
+                f"**{winner_name}** is on a **{new_count} day** streak!"
+            )
+
     all_streaks[category] = {"last_winner": winner_name, "count": new_count}
-    save_json(STREAKS_PATH, all_streaks)
-    
-    updated_king = all_streaks.get("reigning_king", "")
-    return new_count, broken_msg, king_msg, updated_king, winner_name
+    return all_streaks, new_count, broken_msg, king_msg, all_streaks.get("reigning_king", "")
+
 
 def make_bar(val, max_val):
-    if max_val <= 0: return "⬛" * 10
+    if max_val <= 0:
+        return "⬛" * 10
     filled = max(0, min(10, round((val / max_val) * 10)))
     return "🟩" * filled + "⬛" * (10 - filled)
 
-def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, pb_list=None):
+
+def send_discord_post(title, subtitle, ranking, color, dates, streak_cat=None, pb_list=None, streak_state=None):
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
-    if not webhook or not ranking: return
+    if not webhook:
+        raise RuntimeError("DISCORD_WEBHOOK_URL is not configured; refusing to mark a post as sent.")
+    if not ranking:
+        return False
+
     pb_list = pb_list or []
     max_xp = ranking[0][1] if ranking[0][1] > 0 else 1
-    curr_total = sum(item[1] for item in ranking)
-    
+    current_total = sum(item[1] for item in ranking)
     top_winner = ranking[0][0] if ranking[0][1] > 0 else ""
-    
-    broken_msg, king_msg, current_king, streak_holder, streak_count = "", "", "", "", 0
+
+    broken_msg = king_msg = current_king = streak_holder = ""
+    streak_count = 0
+    streak_update = None
     if streak_cat and top_winner:
-        count, b_msg, k_msg, king, holder = update_period_streak(streak_cat, top_winner)
-        broken_msg, king_msg, current_king, streak_holder, streak_count = b_msg, k_msg, king, holder, count
+        (
+            streak_update,
+            streak_count,
+            broken_msg,
+            king_msg,
+            current_king,
+        ) = update_period_streak(streak_cat, top_winner, base_state=streak_state)
+        streak_holder = top_winner
     else:
         current_king = load_json(STREAKS_PATH, {}).get("reigning_king", "")
 
-    full_desc = subtitle
-    if broken_msg: full_desc += broken_msg
-    if king_msg: full_desc += king_msg
-
+    full_desc = subtitle + broken_msg + king_msg
     fields = []
     medals = ["🥇", "🥈", "🥉"]
-    
     gainers = [item for item in ranking if item[1] > 0]
     zeroers = [item for item in ranking if item[1] <= 0]
 
     for i, (name, xp) in enumerate(gainers[:3]):
         pb_star = " ⭐️" if name in pb_list else ""
-        person_tags = ""
-        if name.strip().lower() == current_king.strip().lower():
-            person_tags += " 👑"
-        if streak_cat and name.strip().lower() == streak_holder.strip().lower() and streak_count >= 2:
-            person_tags += f" 🔥 {streak_count}"
-
+        tags = ""
+        if name.strip().casefold() == current_king.strip().casefold():
+            tags += " 👑"
+        if streak_cat and name.strip().casefold() == streak_holder.strip().casefold() and streak_count >= 2:
+            tags += f" 🔥 {streak_count}"
         pct = int((xp / max_xp) * 100) if max_xp > 0 else 0
         fields.append({
-            "name": f"{medals[i]} {name}{person_tags}{pb_star}",
+            "name": f"{medals[i]} {name}{tags}{pb_star}",
             "value": f"`{xp:+,} XP`\n{make_bar(xp, max_xp)} `{pct}%`",
-            "inline": False
+            "inline": False,
         })
 
-    others = []
-    for name, xp in gainers[3:]:
-        others.append(f"**{name}** (`{xp:+,} XP`){' ⭐️' if name in pb_list else ''}")
-    for name, xp in zeroers:
-        others.append(f"**{name}** (`0 XP`) 💤")
-
+    others = [
+        f"**{name}** (`{xp:+,} XP`){' ⭐️' if name in pb_list else ''}"
+        for name, xp in gainers[3:]
+    ]
+    others.extend(f"**{name}** (`0 XP`) 💤" for name, _ in zeroers)
     if others:
         fields.append({"name": "--- Other Characters ---", "value": "\n".join(others), "inline": False})
 
     legend = "⭐️=PB | 🔥=Streak"
     if streak_cat == "daily":
         legend += " | 👑=King"
-    footer_text = f"Team Total: {curr_total:,} XP\n{legend}"
-
-    main_embed = {
+    embed = {
         "title": f"🏆 {title} 🏆",
         "description": full_desc,
         "fields": fields,
         "color": color,
-        "footer": {"text": footer_text}
+        "footer": {"text": f"Team Total: {current_total:,} XP\n{legend}"},
     }
 
-    requests.post(webhook, json={"embeds": [main_embed]})
+    # Do not retry POST automatically: a timeout can be ambiguous and retries can duplicate posts.
+    response = requests.post(webhook, json={"embeds": [embed]}, timeout=API_TIMEOUT)
+    response.raise_for_status()
+    if streak_update is not None:
+        save_json(STREAKS_PATH, streak_update)
+    print(f"Discord accepted: {title} (HTTP {response.status_code})")
+    return True
 
-def get_summed_xp(logs, chars, days=None, month_prefix=None):
+
+def get_summed_xp(logs, chars, days=None, month_prefix=None, now=None):
     rankings = []
-    today = datetime.now(ZoneInfo(TIMEZONE))
-    target_dates = [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, (days or 7) + 1)] if not month_prefix else []
-    
+    today = now or datetime.now(ZoneInfo(TIMEZONE))
+    target_dates = (
+        [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, (days or 7) + 1)]
+        if not month_prefix else []
+    )
     for name in chars:
         char_history = logs.get(name, {})
         total = 0
         if month_prefix:
-            for d, v in char_history.items():
-                if d.startswith(month_prefix):
-                    digits = "".join(c for c in str(v) if c.isdigit())
-                    if digits:
-                        total += int(digits) * (-1 if str(v).startswith('-') else 1)
+            values = (v for date, v in char_history.items() if date.startswith(month_prefix))
         else:
-            for d in target_dates:
-                v = char_history.get(d)
-                if v:
-                    digits = "".join(c for c in str(v) if c.isdigit())
-                    if digits:
-                        total += int(digits) * (-1 if str(v).startswith('-') else 1)
+            values = (char_history.get(date) for date in target_dates)
+        for value in values:
+            if value is not None:
+                total += parse_xp_value(value)
         rankings.append((name, total))
-            
-    rankings.sort(key=lambda x: x[1], reverse=True)
-    return rankings
+    return sorted(rankings, key=lambda item: item[1], reverse=True)
+
 
 def main():
-    dates = get_dates(); logs, state = load_json(LOG_PATH), load_json(STATE_PATH)
-    if not CHAR_FILE.exists(): return
-    with open(CHAR_FILE) as f: chars = [l.strip() for l in f if l.strip()]
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL")
+    if not webhook:
+        raise RuntimeError("Missing DISCORD_WEBHOOK_URL secret; no tracker state was changed.")
 
+    dates = get_dates()
+    logs = load_json(LOG_PATH, {})
+    state = load_json(STATE_PATH, {})
+    state_totals = load_json(TOTALS_PATH, {})
+    if not CHAR_FILE.exists():
+        raise RuntimeError(f"Character list not found: {CHAR_FILE}")
+    with CHAR_FILE.open("r", encoding="utf-8") as handle:
+        chars = [line.strip() for line in handle if line.strip()]
+    if not chars:
+        raise RuntimeError("characters.txt is empty; refusing to update tracker state.")
+
+    # Fetch must complete successfully before any persistent state is changed.
     current_totals = fetch_via_tibiadata_highscores(chars)
-    
-    current_scrapes = {}
-    daily_pb_achievers = []
-    total_non_zero = 0
+    if not current_totals:
+        raise RuntimeError("No configured characters were found in the API response.")
 
-    yesterday = dates['yesterday_iso']
-    
-    # Respect pre-existing valid baselines in totals.json
-    state_totals = load_json(BASE_DIR / "totals.json", {})
+    current_scrapes = {}
     new_state_totals = state_totals.copy()
+    daily_pb_achievers = []
+    yesterday = dates["yesterday_iso"]
 
     for name in chars:
         current_xp = current_totals.get(name)
-        old_total = state_totals.get(name)
-        
-        # If API sweep misses someone, fall back safely to their stored baseline total
         if current_xp is None:
-            if old_total is not None:
-                print(f"⚠️ {name}: Not found in API sweep. Retaining existing baseline total.")
-                current_xp = old_total
-            else:
-                print(f"⚠️ {name}: Not found and no baseline exists.")
-                current_scrapes[name] = 0
-                continue
-            
-        if old_total is not None:
-            gain = current_xp - old_total
-            if gain < -MAX_XP_THRESHOLD or gain > MAX_XP_THRESHOLD:
-                gain = 0
-        else:
-            gain = 0
-            
+            # Missing is unknown, not zero or inactivity. Preserve baseline and omit from rankings.
+            print(f"Skipping {name}: current XP is unknown; baseline and streak status are unchanged.")
+            continue
+
+        old_total = state_totals.get(name)
+        if old_total is None:
+            print(f"Setting initial baseline for {name}; no gain will be inferred.")
+            new_state_totals[name] = current_xp
+            current_scrapes[name] = 0
+            continue
+
+        gain = current_xp - int(old_total)
+        if abs(gain) > MAX_XP_THRESHOLD:
+            print(
+                f"ANOMALY: {name} changed by {gain:+,} XP; "
+                "retaining previous baseline and excluding this sample."
+            )
+            continue
+
         new_state_totals[name] = current_xp
         current_scrapes[name] = gain
-        if gain != 0: 
-            total_non_zero += 1
 
-    save_json(BASE_DIR / "totals.json", new_state_totals)
-
-    if total_non_zero == 0 and len(current_totals) == 0:
-        print(f"🛑 ANTI-ZERO TRIGGERED: Could not fetch API totals.")
-        return 
-
+    # Accumulate multiple valid scrapes for the same reporting day instead of overwriting gains.
     for name, gain in current_scrapes.items():
-        if name not in logs: logs[name] = {}
-        logs[name][yesterday] = f"{gain:+,}"
-        if gain > 0 and update_personal_best(name, gain): daily_pb_achievers.append(name)
-    
+        history = logs.setdefault(name, {})
+        previous = parse_xp_value(history.get(yesterday, 0))
+        daily_total = previous + gain
+        history[yesterday] = f"{daily_total:+,}"
+        if daily_total > 0 and update_personal_best(name, daily_total):
+            daily_pb_achievers.append(name)
+
+    save_json(TOTALS_PATH, new_state_totals)
     save_json(LOG_PATH, logs)
 
-    daily_ranks = [(name, gain) for name, gain in current_scrapes.items()]
-    daily_ranks.sort(key=lambda x: x[1], reverse=True)
+    # Build the day's ranking from cumulative logged gains; unknown characters are not inserted.
+    daily_ranks = [
+        (name, parse_xp_value(logs.get(name, {}).get(yesterday, 0)))
+        for name in current_scrapes
+    ]
+    daily_ranks.sort(key=lambda item: item[1], reverse=True)
     top_daily_winner = daily_ranks[0][0] if daily_ranks and daily_ranks[0][1] > 0 else ""
 
-    all_streaks = load_json(STREAKS_PATH, {"daily":{}, "weekly":{}, "monthly":{}, "reigning_king": ""})
+    all_streaks = load_json(
+        STREAKS_PATH,
+        {"daily": {}, "weekly": {}, "monthly": {}, "reigning_king": ""},
+    )
     reigning_king = all_streaks.get("reigning_king", "")
     king_died_msg = ""
-    
-    if reigning_king:
-        king_xp = current_scrapes.get(reigning_king, 0)
+    king_status_known = reigning_king in current_scrapes if reigning_king else True
+
+    if reigning_king and king_status_known:
+        # Use the cumulative logged gain so a retry after a failed Discord post\n        # does not mistake an already-recorded gain for inactivity.\n        king_xp = dict(daily_ranks).get(reigning_king, 0)
         if king_xp <= 0:
             if king_xp < 0:
-                king_died_msg = f"\n\n💀 **THE KING HAS DIED IN BATTLE!** 💀\n**{reigning_king}** lost `{king_xp:+,} XP` and was stripped of the crown!"
+                king_died_msg = (
+                    f"\n\n💀 **THE KING HAS DIED IN BATTLE!** 💀\n"
+                    f"**{reigning_king}** lost `{king_xp:+,} XP` and was stripped of the crown!"
+                )
             else:
-                king_died_msg = f"\n\n👑❌ **THE KING WAS INACTIVE!** 👑❌\n**{reigning_king}** gained `0 XP` and forfeited the crown!"
-            if all_streaks.get("daily", {}).get("last_winner", "").strip().lower() == reigning_king.strip().lower():
+                king_died_msg = (
+                    f"\n\n👑❌ **THE KING WAS INACTIVE!** 👑❌\n"
+                    f"**{reigning_king}** gained `0 XP` and forfeited the crown!"
+                )
+            if all_streaks.get("daily", {}).get("last_winner", "").strip().casefold() == reigning_king.strip().casefold():
                 all_streaks["daily"] = {"last_winner": "", "count": 0}
+            all_streaks["reigning_king"] = ""
             reigning_king = ""
 
-    if not reigning_king and top_daily_winner:
+    if not reigning_king and top_daily_winner and king_status_known:
         all_streaks["reigning_king"] = top_daily_winner
         if king_died_msg:
             king_died_msg += f"\n👑 **{top_daily_winner}** has instantly seized the vacant throne as the new King!"
         else:
             king_died_msg = f"\n👑 **{top_daily_winner}** has claimed the vacant throne!"
-        save_json(STREAKS_PATH, all_streaks)
-    elif king_died_msg:
-        save_json(STREAKS_PATH, all_streaks)
 
-    if dates['is_monday'] and state.get("last_weekly") != yesterday:
-        r = get_summed_xp(logs, chars, days=7)
-        if r: send_discord_post("Weekly XP Totals", "🗓️ Period: **Last 7 Days**", r, 0x3498db, dates, "weekly")
-        state["last_weekly"] = yesterday
+    if dates["is_monday"] and state.get("last_weekly") != yesterday:
+        ranking = get_summed_xp(logs, chars, days=7)
+        if ranking and send_discord_post("Weekly XP Totals", "🗓️ Period: **Last 7 Days**", ranking, 0x3498DB, dates, "weekly"):
+            state["last_weekly"] = yesterday
+            save_json(STATE_PATH, state)
 
-    if dates['is_first'] and state.get("last_monthly") != yesterday:
-        r = get_summed_xp(logs, chars, month_prefix=dates['month_filter'])
-        if r: send_discord_post("Monthly XP Totals", f"🗓️ Month: **{dates['month_name']}**", r, 0xf1c40f, dates, "monthly")
-        state["last_monthly"] = yesterday
+    if dates["is_first"] and state.get("last_monthly") != yesterday:
+        ranking = get_summed_xp(logs, chars, month_prefix=dates["month_filter"])
+        if ranking and send_discord_post(
+            "Monthly XP Totals",
+            f"🗓️ Month: **{dates['month_name']}**",
+            ranking,
+            0xF1C40F,
+            dates,
+            "monthly",
+        ):
+            state["last_monthly"] = yesterday
+            save_json(STATE_PATH, state)
 
     if daily_ranks and state.get("last_daily") != yesterday:
-        sub_text = f"🗓️ Date: **{dates['yesterday_display']}**"
+        subtitle = f"🗓️ Date: **{dates['yesterday_display']}**"
         if king_died_msg:
-            sub_text += king_died_msg
-        send_discord_post("Daily Champion", sub_text, daily_ranks, 0x2ecc71, dates, "daily", pb_list=daily_pb_achievers)
-        state["last_daily"] = yesterday
+            subtitle += king_died_msg
+        if send_discord_post(
+            "Daily Champion", subtitle, daily_ranks, 0x2ECC71, dates, "daily",
+            pb_list=daily_pb_achievers,
+            streak_state=all_streaks if king_status_known else None,
+        ):
+            state["last_daily"] = yesterday
+            save_json(STATE_PATH, state)
 
-    save_json(STATE_PATH, state)
 
 if __name__ == "__main__":
     main()
