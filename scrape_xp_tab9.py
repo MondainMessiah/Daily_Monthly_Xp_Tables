@@ -395,7 +395,8 @@ def main():
     king_status_known = reigning_king in current_scrapes if reigning_king else True
 
     if reigning_king and king_status_known:
-        # Use the cumulative logged gain so a retry after a failed Discord post\n        # does not mistake an already-recorded gain for inactivity.\n        king_xp = dict(daily_ranks).get(reigning_king, 0)
+        # Use cumulative logged gain so retries do not mistake an already-recorded gain for inactivity.
+        king_xp = dict(daily_ranks).get(reigning_king, 0)
         if king_xp <= 0:
             if king_xp < 0:
                 king_died_msg = (
@@ -404,7 +405,7 @@ def main():
                 )
             else:
                 king_died_msg = (
-                    f"\n\n👑❌ **THE KING WAS INACTIVE!** 👑❌\n"
+                    "\n\n👑❌ **THE KING WAS INACTIVE!** 👑❌\n"
                     f"**{reigning_king}** gained `0 XP` and forfeited the crown!"
                 )
             if all_streaks.get("daily", {}).get("last_winner", "").strip().casefold() == reigning_king.strip().casefold():
